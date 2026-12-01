@@ -23,7 +23,7 @@ You know the PR. Somebody had to add one endpoint and one column, and somehow it
 
 The annoying part is that you can't even complain properly, because every line is fine! It has tests! It "handles failures"! So you approve it, and now your repo owns a retry system for something that costs the user one extra click, plus a history table that nobody is ever going to read.
 
-Gardener is a GitHub Action that reads the PR, figures out what it's actually for, and counts how many of those lines the job needed. Then it posts a chart on the PR with the crap coloured pink. Everybody gets the same treatment, including you (sorry).
+Gardener is an agent skill that reads a PR or branch, figures out what it's actually for, and counts how many of those lines the job needed. Then it draws a chart with the crap coloured pink (and can post it to the PR if you ask). Everybody gets the same treatment, including you (sorry).
 
 ## Two levels 🎮
 
@@ -61,77 +61,41 @@ Under the table there's a short list of questions for whoever owns the code ("is
 
 ## Ok I want it
 
-The reviewer inside the action is a coding agent, and you pick which one: the [Codex CLI](https://github.com/openai/codex) (the default) or [Claude Code](https://github.com/anthropics/claude-code). Either way it has to sign in somehow.
+Gardener is a native skill ([`SKILL.md`](SKILL.md) + zero-dependency Python scripts + `prompts/`). Your coding agent orchestrates the review using fresh subagents as blind judges, while Python handles diffing, line classification, scoring, SVG rendering, and optional GitHub posting.
 
-**1.** Add one secret to the repo you want reviewed:
+**1.** Clone this repo and symlink it into your agent's skills directory (for example `~/.claude/skills/gardener`):
 
-- for Codex, `CODEX_ACCESS_TOKEN`: a Codex access token from a ChatGPT Business or Enterprise workspace, which runs on the workspace's plan
-- for Claude, `CLAUDE_CODE_OAUTH_TOKEN`: what `claude setup-token` prints, which runs on your Claude plan (then also set `agent: claude`)
-
-(API keys work too, if you enjoy paying per token: `openai-api-key` or `anthropic-api-key`.)
-
-**2.** Copy [`examples/workflow.yml`](examples/workflow.yml) to `.github/workflows/gardener.yml`:
-
-```yaml
-name: Gardener
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-
-concurrency:
-  group: gardener-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
-permissions:
-  contents: write        # the chart images live on a branch of their own
-  pull-requests: write   # to post the review
-
-jobs:
-  review:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: Ax6/gardener@main
-        with:
-          codex-access-token: ${{ secrets.CODEX_ACCESS_TOKEN }}
+```bash
+git clone https://github.com/Ax6/gardener
+ln -s "$(pwd)/gardener" ~/.claude/skills/gardener
 ```
 
-**3.** Open a PR and go make a coffee ☕ Small PRs get their review in a few minutes. The thousand-line ones can take half an hour or more, since the reviewer really does go and read the code around every piece.
+**2.** Ask your agent to run Gardener on a PR or branch:
 
-<details>
-<summary>All the knobs</summary>
+- *"Run gardener on PR #728"*
+- *"Check this branch with gardener"*
+- *"Run gardener on https://github.com/org/repo/pull/42 and post the review when done"*
 
-<br>
+If you're signed into `gh` (`gh auth login`), Gardener automatically fetches PR metadata, detects stacked PRs, and lets the reviewer look up other repos and open PRs in your org via `look.py`. (You can also set `GARDENER_READ_TOKEN` if you prefer a dedicated read-only token.)
 
-| Input | Default | What it does |
-|---|---|---|
-| `agent` | `codex` | Which coding agent reviews: `codex` or `claude`. |
-| `mode` | `report` | `report` posts the review and passes. `enforce` also fails the job when a level is above its limit. |
-| `read-token` | | A read-only token for your organisation's repos (contents and pull requests). With it the reviewer goes and looks things up by itself: who calls this route, does the other service already check this, is the other half of the change sitting in an open PR. |
-| `others` | | Repositories this code talks to, one per line: `OWNER/NAME@REF=a few words on what it is`. The reviewer reads them to see what the other side already does. |
-| `others-token` | | A token that can read the repositories in `others`. |
-| `model` | the reviewer's default | Model for the reviewer. |
-| `effort` | `high` | Reasoning effort for the reviewer. |
-| `scope-limits` | `20,30` | The two Scope marks, in percent. |
-| `weight-limits` | `10,15` | The two Weight marks, in percent. |
-| `min-lines` | `30` | Smaller pull requests are skipped. |
-| `skip-paths` | | Paths that aren't part of the running application, one per line: `lab/`, `notebooks/`, `*.ipynb`. They're left out of both scores, and the review says how many lines that was. |
-| `only-paths` | | The other way round: when set, only these paths are counted. `skip-paths` still wins. |
-| `reviewer-command` | `codex exec …` | Use another agent. It gets the task as its last argument and must write the file the task names. |
+**3.** Go make a coffee ☕ Small PRs finish in a couple of minutes. Thousand-line ones take longer, since the reviewer really does go and read the code around every piece.
 
-The action sets three outputs: `scope`, `weight` and `above-the-limit`.
+## How the skill runs under the hood
 
-</details>
+```bash
+python3 -m gardener prepare --repo . --pr 42 --work /tmp/gardener-run
+# -> coordinator spawns blind Scope subagent(s) -> scope.json
+python3 -m gardener score --work /tmp/gardener-run
+# -> if Scope passes, coordinator spawns blind Weight subagents -> weight-*.json
+python3 -m gardener score --work /tmp/gardener-run
+# -> writes report.md, card-light.svg, card-dark.svg, outcome.json
+python3 -m gardener publish --work /tmp/gardener-run   # opt-in: posts review to GitHub
+```
 
-## Can it block merges?
-
-Yep. With `mode: enforce` the job fails when a level is above its limit. But please run it on `report` for a couple of weeks first and look at what it says about your own PRs before you let it stop anybody else's.
-
-One more thing if you do enforce. A workflow file that lives in the reviewed repo can be edited by the very PR it's judging, which is a pretty funny loophole. An organisation ruleset that requires a workflow from a central repo closes it.
+```bash
+python3 -m unittest discover tests   # the tests
+python3 examples/demo.py             # redraw the example charts
+```
 
 ## How the counting works
 
@@ -164,27 +128,8 @@ The prompts are in [`prompts/`](prompts) and they're pretty much the whole produ
 - "Durable", "guaranteed", "hardened" and friends never count as what the PR is for. Those words are how a title asks for extra machinery, and the machinery has to earn its place: what does one failure cost, compared to the lines it adds?
 - Some stuff is never bloat: the thing the PR is for and the test that shows it, the only check on input from outside, the only check on who can see or change data, error handling that stops stored data getting lost, and changes the PR forces in other places.
 - It has to go and look before it rules. It can't call a line a duplicate until it has found the code being duplicated, and it writes down what it searched for.
-- An open PR counts as existing. Half of a change often lives in another repo's PR that isn't merged yet, so with a `read-token` the reviewer checks open PRs before it says "nobody uses this". And when a field in a response has no reader anywhere, that's a question for you ("who is going to read this?") and not a cut.
+- An open PR counts as existing. Half of a change often lives in another repo's PR that isn't merged yet, so with `gh` auth (or `GARDENER_READ_TOKEN`) the reviewer checks open PRs before it says "nobody uses this". And when a field in a response has no reader anywhere, that's a question for you ("who is going to read this?") and not a cut.
 - Simple words only.
-
-## Run it on your laptop
-
-It's plain Python with nothing to install. With the Codex CLI signed in (or Claude Code, with `--agent claude`):
-
-```bash
-git clone https://github.com/Ax6/gardener && cd gardener
-
-python3 -m gardener run \
-  --repo ~/code/shop --base origin/main --head my-branch \
-  --title "Export monthly reports" --description @description.md
-```
-
-If you leave out `--pr` it posts nothing and just leaves the charts and all of the reviewer's notes in `.gardener/`.
-
-```bash
-python3 -m unittest discover tests   # the tests
-python3 examples/demo.py             # redraw the example charts
-```
 
 ## Where it's still dumb
 
@@ -192,8 +137,7 @@ python3 examples/demo.py             # redraw the example charts
 - Different models are differently strict. Same PR, same prompt: one model called about 50% of it extra, another about 85%. Both said "way over", but the marks only mean something for the model you set them with, so pick one reviewer and stick to it.
 - The Weight marks are a first guess. The Scope marks were picked after looking at where real PRs landed, and Weight hasn't had that yet.
 - It's slow. Reading the code around every piece takes minutes.
-- It trusts your team. The reviewer reads whatever the PR author wrote, and it runs signed in to the model on your runner. It never gets a token that can write, and the only one it can see at all is the `read-token`, if you set one (so keep that one read-only). Still, use it on PRs from your own people. Fork PRs get no secrets from GitHub, so they don't get reviewed.
-- The GitHub Action wrapper is the newest part and the least tried. The review itself has run on plenty of real PRs from the command line.
+- It trusts your team. The reviewer reads whatever the PR author wrote, and runs with your local read access (`gh` or `GARDENER_READ_TOKEN`). Use it on PRs from people you trust.
 
 ## Licence
 

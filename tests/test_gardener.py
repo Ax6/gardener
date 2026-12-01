@@ -1,5 +1,8 @@
 """python3 -m unittest discover tests"""
 
+import contextlib
+import io
+import json
 import os
 import subprocess
 import sys
@@ -9,7 +12,7 @@ import xml.dom.minidom
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gardener import account, card, cli, github, lines, look, reviewer, scope, stack, weight  # noqa: E402
+from gardener import account, card, cli, github, lines, look, scope, stack, weight  # noqa: E402
 
 DIFF = """diff --git a/shop/cart.py b/shop/cart.py
 --- a/shop/cart.py
@@ -139,10 +142,87 @@ class Look(unittest.TestCase):
         for bad in ("..", "a b", "shop;ls", ""):
             self.assertRaises(look.Refused, look.repo, bad)
 
-    def test_the_reviewer_may_run_look_only_when_it_is_set_up(self):
-        for on in (None, {"GARDENER_ORG": "acme"}):
-            argv, _ = reviewer.command({"agent": "claude", "look": on}, "/tmp/work", "task", ["/tmp/repo"])
-            self.assertEqual(f"Bash(python3 {reviewer.LOOK} *)" in argv, bool(on))
+
+class SkillCli(unittest.TestCase):
+    def test_parse_pr_accepts_numbers_and_github_urls(self):
+        self.assertEqual(cli.parse_pr("42"), (42, ""))
+        self.assertEqual(cli.parse_pr("#42"), (42, ""))
+        self.assertEqual(cli.parse_pr("https://github.com/acme/shop/pull/42/files"), (42, "acme/shop"))
+        self.assertRaises(ValueError, cli.parse_pr, "not-a-pr")
+
+    def test_prepare_and_score_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            work = os.path.join(tmp, "work")
+            os.makedirs(repo)
+            git = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+            git("init", "-q", "-b", "main")
+            with open(os.path.join(repo, "cart.py"), "w") as fh:
+                fh.write("def old():\n    return 0\n")
+            git("add", "."), git("commit", "-q", "-m", "base")
+            with open(os.path.join(repo, "cart.py"), "w") as fh:
+                fh.write("def old():\n    return 0\n\n# comment\ndef total(items):\n    a = 1\n    b = 2\n    return sum(items)\n")
+            git("commit", "-q", "-am", "add total")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["prepare", "--repo", repo, "--base", "HEAD~1", "--head", "HEAD",
+                                           "--min-lines", "1", "--work", work]), 0)
+            with open(os.path.join(work, "prep.json"), encoding="utf-8") as fh:
+                prep = json.load(fh)
+            self.assertFalse(prep["below_min_lines"])
+            self.assertTrue(prep["lanes"]["code"])
+            self.assertFalse(prep["lanes"]["tests"])
+            self.assertTrue(prep["lanes"]["comments"])
+
+            # 1 of 5 lines beyond = 20%, right on the 20% mark -> needs_rerun is True
+            review = {"purpose": "Add total", "pieces": [
+                {"name": "Add total", "role": "core", "needs": 3, "ranges": [{"file": "cart.py", "start": 4, "end": 7}]},
+                {"name": "Extra", "role": "beyond", "ranges": [{"file": "cart.py", "start": 8, "end": 8}]},
+            ], "decisions": ["Keep extra?"]}
+            with open(os.path.join(work, "scope.json"), "w", encoding="utf-8") as fh:
+                json.dump(review, fh)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["score", "--work", work]), 0)
+            with open(os.path.join(work, "outcome.json"), encoding="utf-8") as fh:
+                out1 = json.load(fh)
+            self.assertTrue(out1["needs_rerun"])
+            self.assertFalse(out1["run_weight"])
+
+            # Add two more runs (0% and 40%); median is 20% -> needs_rerun becomes False, run_weight becomes True
+            with open(os.path.join(work, "scope-2.json"), "w", encoding="utf-8") as fh:
+                json.dump({"purpose": "Add total", "pieces": [
+                    {"name": "Add total", "role": "core", "needs": 4, "ranges": [{"file": "cart.py", "start": 4, "end": 8}]},
+                ]}, fh)
+            with open(os.path.join(work, "scope-3.json"), "w", encoding="utf-8") as fh:
+                json.dump({"purpose": "Add total", "pieces": [
+                    {"name": "Add total", "role": "core", "needs": 2, "ranges": [{"file": "cart.py", "start": 4, "end": 8}]},
+                ]}, fh)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["score", "--work", work]), 0)
+            with open(os.path.join(work, "outcome.json"), encoding="utf-8") as fh:
+                out2 = json.load(fh)
+            self.assertFalse(out2["needs_rerun"])
+            self.assertTrue(out2["run_weight"])
+            self.assertEqual(out2["scope_runs"], 3)
+            self.assertTrue(os.path.exists(out2["report"]))
+            self.assertTrue(os.path.exists(out2["card_light"]))
+
+            # Add weight findings and re-score
+            with open(os.path.join(work, "weight-code.json"), "w", encoding="utf-8") as fh:
+                json.dump({"summary": "One unused var", "findings": [
+                    {"category": "code_needless_check", "file": "cart.py", "start": 6, "end": 6, "reason": "unused"},
+                ]}, fh)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["score", "--work", work]), 0)
+            with open(os.path.join(work, "outcome.json"), encoding="utf-8") as fh:
+                out3 = json.load(fh)
+            self.assertFalse(out3["run_weight"])
+            self.assertIsNotNone(out3["weight"])
+            with open(out3["report"], encoding="utf-8") as fh:
+                report = fh.read()
+            self.assertIn("Add total", report)
+            self.assertIn("Needless check", report)
 
 
 class Post(unittest.TestCase):

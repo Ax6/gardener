@@ -46,6 +46,19 @@ def certificates():
     return ctx
 
 
+def resolve_token():
+    if TOKEN:
+        return TOKEN
+    env = os.environ.get("GARDENER_READ_TOKEN", "")
+    if env:
+        return env
+    try:
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def get(path, accept="application/vnd.github+json", retry=True):
     req = urllib.request.Request(API + path, headers={
         "Authorization": f"Bearer {TOKEN}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gardener"})
@@ -170,7 +183,11 @@ def cmd_show(a):
 
 
 def main(argv=None):
+    global ORG, TOKEN, DIR, UNDER_REVIEW
     p = argparse.ArgumentParser(prog="look", description=__doc__.split("\n")[0])
+    p.add_argument("--org", default=ORG)
+    p.add_argument("--dir", default=DIR)
+    p.add_argument("--head-sha", default=UNDER_REVIEW)
     sub = p.add_subparsers(dest="cmd", required=True)
     q = sub.add_parser("search")
     q.add_argument("text")
@@ -193,8 +210,12 @@ def main(argv=None):
     q.add_argument("--lines", metavar="A-B")
     q.set_defaults(fn=cmd_show)
     a = p.parse_args(argv)
+    ORG = a.org
+    DIR = a.dir
+    UNDER_REVIEW = a.head_sha
+    TOKEN = resolve_token()
     if not (ORG and TOKEN):
-        sys.exit("look is not set up: it needs GARDENER_ORG and GARDENER_READ_TOKEN")
+        sys.exit("look is not set up: it needs --org (or GARDENER_ORG) and GARDENER_READ_TOKEN or `gh auth login`")
     try:
         a.fn(a)
     except Refused as e:
