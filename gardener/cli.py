@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -26,7 +27,26 @@ LANE_LABELS = {
     "weight-tests.json": "Tests",
     "weight-comments.json": "Comments and docs",
 }
+LANES = ("code", "tests", "comments")
+SCOPE_RUNS = ("scope", "scope-2", "scope-3")
+JUDGES = SCOPE_RUNS + tuple(f"weight-{lane}" for lane in LANES)
+# What score writes. prepare removes these with the judges' folders, so nothing from an earlier run is read again.
+SCORED = ("outcome.json", "report.md", "card-light.svg", "card-dark.svg", "stack.md")
 PR_URL_RE = re.compile(r"github\.com/([^/]+/[^/]+)/pull/(\d+)")
+REMOTE_RE = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$")
+
+
+class Stop(Exception):
+    """A reason the command cannot go on. It is printed without a traceback."""
+
+
+def judge_out(work, name):
+    """Each judge writes into a folder of its own, so no judge finds another one's result next to its inputs."""
+    return os.path.join(work, "judges", name, f"{name}.json")
+
+
+def existing(paths):
+    return [p for p in paths if os.path.exists(p)]
 
 
 def limits(text):
@@ -61,12 +81,24 @@ def parse_pr(value):
     raise ValueError(f"expected a PR number or GitHub PR URL, got {value!r}")
 
 
-def detect_github_repo(repo):
-    r = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return ""
-    found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?\s*$", r.stdout.strip())
+def remote_repo(repo, remote):
+    """OWNER/NAME that `remote` points at, or empty."""
+    r = subprocess.run(["git", "-C", repo, "remote", "get-url", remote], capture_output=True, text=True)
+    found = REMOTE_RE.search(r.stdout.strip()) if r.returncode == 0 else None
     return found.group(1) if found else ""
+
+
+def detect_github_repo(repo):
+    return remote_repo(repo, "origin")
+
+
+def remote_for(repo, github_repo):
+    """The remote of `repo` that points at `github_repo`, preferring origin."""
+    names = subprocess.run(["git", "-C", repo, "remote"], capture_output=True, text=True).stdout.split()
+    for name in sorted(names, key=lambda n: n != "origin"):
+        if remote_repo(repo, name).lower() == github_repo.lower():
+            return name
+    raise Stop(f"{repo} has no remote for {github_repo}; pass --repo with a checkout of that repository")
 
 
 def detect_base(repo):
@@ -89,15 +121,17 @@ def diff_of(repo, base, head, spacing=False):
     return sh("git", "-C", repo, "diff", *([] if spacing else ["-w"]), f"{base}...{head}")
 
 
-def look_command(org, work, head_sha):
-    """Command string for look.py, or None when org or GitHub auth is unavailable."""
-    if not (org and look.resolve_token()):
+def look_command(org, work, head_sha, allow_gh=False):
+    """Command string for look.py, or None when org or a token is unavailable. The `gh` login is
+    only handed to the reviewer when `allow_gh` says so; otherwise it needs GARDENER_READ_TOKEN."""
+    if not (org and (os.environ.get("GARDENER_READ_TOKEN") or (allow_gh and look.gh_token()))):
         return None
     look_dir = os.path.join(work, "look")
-    return f"python3 {shlex.quote(LOOK)} --org {shlex.quote(org)} --dir {shlex.quote(look_dir)} --head-sha {head_sha}"
+    env = "GARDENER_ALLOW_GH_TOKEN=1 " if allow_gh else ""
+    return f"{env}python3 {shlex.quote(LOOK)} --org {shlex.quote(org)} --dir {shlex.quote(look_dir)} --head-sha {head_sha}"
 
 
-def stack_of(repo, pr_number, github_repo, base_sha, work, no_stack=False):
+def stack_of(repo, remote, pr_number, github_repo, base_sha, work, no_stack=False):
     """Step 0. When the pull request is part of a stack: the commit its own lines start from, a
     line for the top of the review, questions for the owner, and a file for the reviewer.
     None when it stands alone, or when the stack cannot be read; the review then runs as before."""
@@ -111,7 +145,7 @@ def stack_of(repo, pr_number, github_repo, base_sha, work, no_stack=False):
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         auth = ["-c", "http.extraheader=AUTHORIZATION: basic "
                 + base64.b64encode(f"x-access-token:{token}".encode()).decode()] if token else []
-        sh("git", "-C", repo, *auth, "fetch", "--quiet", "origin",
+        sh("git", "-C", repo, *auth, "fetch", "--quiet", remote,
            *(f'+refs/pull/{p["number"]}/head:refs/gardener/pr-{p["number"]}' for p in prs))
         memo = {}
 
@@ -222,6 +256,9 @@ def cmd_prepare(args):
     work = os.path.realpath(args.work)
     repo = os.path.realpath(args.repo)
     os.makedirs(work, exist_ok=True)
+    shutil.rmtree(os.path.join(work, "judges"), ignore_errors=True)
+    for path in existing(os.path.join(work, name) for name in SCORED):
+        os.remove(path)
 
     pr_number, url_repo = parse_pr(args.pr)
     github_repo = args.github_repo or url_repo or detect_github_repo(repo)
@@ -231,24 +268,33 @@ def cmd_prepare(args):
     description = args.description_text()
     base = args.base
     head = args.head
+    for flag, ref in (("--base", base), ("--head", head)):
+        if ref and not has_commit(repo, ref):
+            raise Stop(f"{flag} {ref} is not a commit in {repo}")
 
+    remote = None
     if pr_number is not None:
-        cmd = ["gh", "pr", "view", str(pr_number), "--json", "number,title,body,baseRefName,baseRefOid,headRefName,headRefOid"]
-        if github_repo:
-            cmd += ["--repo", github_repo]
-        info = json.loads(sh(*cmd))
+        if not github_repo:
+            raise Stop(f"cannot tell which GitHub repository PR #{pr_number} is in; pass --github-repo or a PR URL")
+        remote = remote_for(repo, github_repo)
+        info = json.loads(sh("gh", "pr", "view", str(pr_number), "--repo", github_repo,
+                             "--json", "title,body,baseRefName,baseRefOid,headRefOid"))
         title = title or info.get("title", "")
         description = description or info.get("body", "")
-        base = base or info.get("baseRefOid") or f"origin/{info['baseRefName']}"
-        head = head or info.get("headRefOid")
-        if head and not has_commit(repo, head):
-            sh("git", "-C", repo, "fetch", "--quiet", "origin", f"+refs/pull/{pr_number}/head:refs/gardener/pr-{pr_number}")
-            if not has_commit(repo, head):
-                head = f"refs/gardener/pr-{pr_number}"
-        if base and not has_commit(repo, base):
-            sh("git", "-C", repo, "fetch", "--quiet", "origin", info["baseRefName"])
-            if not has_commit(repo, base):
-                base = f"origin/{info['baseRefName']}"
+        # The review is of the exact commits GitHub shows, never of whatever a branch name points at locally.
+        wanted = []
+        if not head:
+            head = info["headRefOid"]
+            wanted.append(("head", head, f"+refs/pull/{pr_number}/head:refs/gardener/pr-{pr_number}"))
+        if not base:
+            base = info["baseRefOid"]
+            wanted.append(("base", base, info["baseRefName"]))
+        for what, sha, refspec in wanted:
+            if not has_commit(repo, sha):
+                sh("git", "-C", repo, "fetch", "--quiet", remote, refspec)
+            if not has_commit(repo, sha):
+                raise Stop(f"the {what} of PR #{pr_number} ({sha[:12]}) is not in {repo} after fetching from {remote}; "
+                           "the pull request may have moved, run prepare again")
     else:
         base = base or detect_base(repo)
         head = head or "HEAD"
@@ -261,7 +307,7 @@ def cmd_prepare(args):
     if not description:
         description = sh("git", "-C", repo, "log", "--format=%s%n%b", f"{base_sha}..{head_sha}").strip()
 
-    stacked = stack_of(repo, pr_number, github_repo, base_sha, work, no_stack=args.no_stack)
+    stacked = stack_of(repo, remote, pr_number, github_repo, base_sha, work, no_stack=args.no_stack)
     own_base = stacked["base"] if stacked else base_sha
     diff = diff_of(repo, own_base, head_sha)
     stats = lines.collect(diff, repo, head_sha, args.only or (), args.skip or ())
@@ -295,13 +341,16 @@ def cmd_prepare(args):
         "stack": stacked["file"] if stacked else None,
         "stack_note": stacked["note"] if stacked else "",
         "stack_questions": stacked["questions"] if stacked else [],
-        "look": look_command(org, work, head_sha),
+        "look": look_command(org, work, head_sha, args.allow_gh_token),
         "others": [{"path": p, "ref": ref, "note": note} for p, ref, note in others],
+        "judges": {name: judge_out(work, name) for name in JUDGES},
         "written": written,
         "min_lines": args.min_lines,
         "below_min_lines": written < args.min_lines,
         "lanes": lanes,
     }
+    for path in prep["judges"].values():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(os.path.join(work, "prep.json"), "w", encoding="utf-8") as fh:
         json.dump(prep, fh, indent=2)
     print(json.dumps(prep, indent=2))
@@ -318,14 +367,16 @@ def cmd_score(args):
             prep = json.load(fh)
     else:
         prep = {}
+    # A score that stops must not leave the last one behind for publish to post.
+    for path in existing([os.path.join(work, "outcome.json")]):
+        os.remove(path)
+    judges = prep.get("judges") or {name: judge_out(work, name) for name in JUDGES}
 
-    scope_paths = list(args.scope or [])
+    scope_paths = list(args.scope or existing(judges[name] for name in SCOPE_RUNS))
     if not scope_paths:
-        scope_paths = [os.path.join(work, name) for name in ("scope.json", "scope-2.json", "scope-3.json")
-                       if os.path.exists(os.path.join(work, name))]
-    if not scope_paths:
-        print("no scope result files found in work directory", file=sys.stderr)
-        return 2
+        raise Stop("no scope result files found in work directory")
+    if len(scope_paths) == 2:
+        raise Stop("found 2 scope runs; a borderline rerun needs both extra runs before it can be scored")
 
     scored = []
     for path in scope_paths:
@@ -342,10 +393,13 @@ def cmd_score(args):
     needs_rerun = len(scored) == 1 and near(sm["share"], args.scope_limits, args.rerun_margin)
     s_state = card.outcome(sm["share"], args.scope_limits)
 
-    weight_paths = list(args.weight or [])
-    if not weight_paths:
-        weight_paths = [os.path.join(work, name) for name in ("weight-code.json", "weight-tests.json", "weight-comments.json")
-                        if os.path.exists(os.path.join(work, name))]
+    weight_paths = list(args.weight or existing(judges[f"weight-{lane}"] for lane in LANES))
+    if weight_paths and not args.weight:
+        # A lane that never reported would score its lines as clean.
+        missing = [lane for lane in LANES if (prep.get("lanes") or {}).get(lane)
+                   and not os.path.exists(judges[f"weight-{lane}"])]
+        if missing:
+            raise Stop(f"weight results are missing for: {', '.join(missing)}; run those lanes before scoring")
     wm = load_weight_files(weight_paths, stats)
     w_state = card.outcome(wm["share"], args.weight_limits) if wm else "skip"
 
@@ -375,6 +429,11 @@ def cmd_score(args):
         "report": report_path,
         "card_light": card_light,
         "card_dark": card_dark,
+        # publish posts exactly what was scored.
+        "scope_limits": list(args.scope_limits),
+        "weight_limits": list(args.weight_limits),
+        "note": note,
+        "weight_files": [os.path.realpath(p) for p in weight_paths],
     }
     with open(os.path.join(work, "outcome.json"), "w", encoding="utf-8") as fh:
         json.dump(outcome, fh, indent=2)
@@ -403,12 +462,9 @@ def cmd_publish(args):
     if stack_qs:
         sm["decisions"] = list(stack_qs) + [q for q in sm["decisions"] if q not in stack_qs]
 
-    weight_paths = [os.path.join(work, name) for name in ("weight-code.json", "weight-tests.json", "weight-comments.json")
-                    if os.path.exists(os.path.join(work, name))]
-    wm = load_weight_files(weight_paths, stats)
-
-    cfg = {"scope_limits": args.scope_limits, "weight_limits": args.weight_limits}
-    note = " ".join(x for x in (args.note, prep.get("stack_note", "")) if x)
+    wm = load_weight_files(outcome["weight_files"], stats)
+    cfg = {"scope_limits": tuple(outcome["scope_limits"]), "weight_limits": tuple(outcome["weight_limits"])}
+    note = outcome["note"]
     # Comments are placed against the diff GitHub shows, which has the spacing changes in it.
     posted = diff_of(prep["repo"], prep["base"], prep["head_sha"], spacing=True)
     print(github.publish(github_repo, pr_number, prep["head_sha"], sm, wm, stats, posted, cfg, note, args.dry_run))
@@ -459,6 +515,8 @@ def main(argv=None):
                      help="paths left out of both scores, for example lab/ or *.ipynb; repeatable")
     prp.add_argument("--only", action="append", metavar="PATTERN", help="when given, only these paths are counted; repeatable")
     prp.add_argument("--no-stack", action="store_true", help="skip stacked-PR detection")
+    prp.add_argument("--allow-gh-token", action="store_true",
+                     help="let the reviewer's look.py use your `gh` login when GARDENER_READ_TOKEN is not set")
     prp.add_argument("--min-lines", type=int, default=30, help="flag reviews with fewer written lines than this")
     prp.add_argument("--work", default=".gardener", help="directory for inputs, reviewer outputs and charts")
     prp.set_defaults(fn=cmd_prepare)
@@ -476,9 +534,7 @@ def main(argv=None):
     pub.add_argument("--work", required=True, help="work directory with prep.json, stats.json and outcome.json")
     pub.add_argument("--pr", help="pull request number or URL (defaults to prep.json)")
     pub.add_argument("--github-repo", default="", help="OWNER/NAME (defaults to prep.json)")
-    pub.add_argument("--note", default="", help="a line shown above the chart")
     pub.add_argument("--dry-run", action="store_true", help="do everything except post")
-    marks(pub)
     pub.set_defaults(fn=cmd_publish)
 
     c = sub.add_parser("collect", help="count the added lines of a diff")
@@ -500,7 +556,14 @@ def main(argv=None):
     if args.cmd == "prepare":
         d = args.description
         args.description_text = lambda: open(d[1:], encoding="utf-8").read() if d.startswith("@") else d
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except Stop as err:
+        print(f"gardener {args.cmd}: {err}", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as err:
+        print(f"gardener {args.cmd}: {shlex.join(err.cmd)} failed: {(err.stderr or '').strip()}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

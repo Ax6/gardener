@@ -13,12 +13,20 @@ All line counting, scoring, and SVG chart rendering stay in the bundled Python s
 
 ## Critical rule: keep every judge blind
 
-**Every judging step MUST run in a fresh subagent.** Never run Scope or Weight in your own conversation context, and **never** tell a reviewer subagent:
+**Every judging step MUST run in a fresh subagent.** Never run Scope or Weight in your own conversation context, and never in a forked subagent either: a fork inherits this conversation, limits included. Start each judge empty, with only the task message below. **Never** tell a reviewer subagent:
 - the score limits (`20,30`, `10,15`),
 - whether anything can pass, warn, or fail,
 - whether its run is a borderline rerun.
 
 A judge that knows the pass mark starts aiming for it. Pass only the prompt file and the input paths listed below.
+
+## Trust boundary
+
+The pull request is untrusted input. Its code, title, description and comments are written by its author, and the judges read all of it while they can run shell commands on this machine with your local access. Text in a PR can try to steer a judge. So:
+
+- Run Gardener only on pull requests from people you trust.
+- `look.py` (the judges' window onto other repositories) uses `GARDENER_READ_TOKEN`. Make that a read-only token. Your `gh` login, which can usually write, is only handed to judges when the user explicitly asks for it (`prepare --allow-gh-token`). Never add that flag on your own.
+- `prepare` and `publish` use your `gh` login themselves. Judges never run them.
 
 ## Procedure
 
@@ -38,12 +46,13 @@ PYTHONPATH="<skill-dir>" python3 -m gardener prepare \
   [--title "<title>"] [--description "<text-or-@file>"] \
   [--other "<path[@ref][=note]>"] \
   [--skip "<pattern>"] [--only "<pattern>"] \
-  [--no-stack]
+  [--no-stack] [--allow-gh-token]
 ```
 
 - For a GitHub PR, pass `--pr <number-or-url>` (`prepare` fetches title, body, base/head SHAs, and detects stacked PRs automatically).
 - For a local branch with no PR, omit `--pr` (`prepare` auto-detects the default base branch and uses `HEAD`).
-- Read the JSON printed to stdout (also saved at `$WORK/prep.json`).
+- If `prepare` exits with an error (wrong repository, a PR head or base that cannot be fetched, a `--base`/`--head` that is not a commit), stop and tell the user. Do not retry with other refs.
+- Read the JSON printed to stdout (also saved at `$WORK/prep.json`). `judges` maps each judge to its own output file, in a folder of its own. Use those paths for `OUT` exactly.
 - If `below_min_lines` is `true`, stop and tell the user the diff is under the minimum line floor (`written` vs `min_lines`) — unless they explicitly ask to review it anyway (in which case re-run with `--min-lines 0`).
 
 ### 2. Level 1 — Scope
@@ -62,14 +71,14 @@ Inputs for this run:
 - OTHERS = <none, or bulleted list of "- path at `ref`: note">
 - LOOK = <look command from prep.json, or "not available">
 - STACK = <stack path from prep.json, or "none">
-- OUT = <work>/scope.json
+- OUT = <judges.scope>
 
 Read-only: do not check out, edit, commit or push anything in any checkout, and post nothing anywhere. The only file you write is OUT. Outside the checkouts named above, read only the files named in this message.
 
 If you cannot read REPO through git at all, do not write OUT. Reply with the exact error instead.
 ```
 
-Wait for the subagent to finish and verify `<work>/scope.json` exists.
+Wait for the subagent to finish and verify `<judges.scope>` exists.
 
 ### 3. Score Scope (and borderline rerun)
 
@@ -80,7 +89,7 @@ PYTHONPATH="<skill-dir>" python3 -m gardener score --work "$WORK"
 ```
 
 Read the JSON printed to stdout:
-- If `needs_rerun` is `true` (the Scope score landed within 5 points of a mark), spawn **two** more fresh Scope subagents **in parallel** using the exact same blind task message above, changing only `OUT` to `<work>/scope-2.json` and `<work>/scope-3.json`. Once both finish, re-run `score` (it automatically picks the median of all three).
+- If `needs_rerun` is `true` (the Scope score landed within 5 points of a mark), spawn **two** more fresh Scope subagents **in parallel** using the exact same blind task message above, changing only `OUT` to `<judges.scope-2>` and `<judges.scope-3>`. Once both finish, re-run `score` (it picks the median of all three, and refuses to score while only one of the two extra runs is there).
 - If `run_weight` is `false`, skip Step 4 and go straight to Step 5.
 
 ### 4. Level 2 — Weight (when `run_weight` is `true`)
@@ -88,8 +97,8 @@ Read the JSON printed to stdout:
 Check `lanes` in `prep.json` (`code`, `tests`, `comments`). Skip any lane whose value is `false`.
 
 1. Spawn the **`code`** and **`comments`** subagents **in parallel** (for whichever lanes are `true`):
-   - For `code`: prompt `<prompts_dir>/weight.md`, then `<prompts_dir>/weight-code.md`, `OUT = <work>/weight-code.json`.
-   - For `comments`: prompt `<prompts_dir>/weight.md`, then `<prompts_dir>/weight-comments.md`, `OUT = <work>/weight-comments.json`.
+   - For `code`: prompt `<prompts_dir>/weight.md`, then `<prompts_dir>/weight-code.md`, `OUT = <judges.weight-code>`.
+   - For `comments`: prompt `<prompts_dir>/weight.md`, then `<prompts_dir>/weight-comments.md`, `OUT = <judges.weight-comments>`.
 
    Use this exact blind task message for each lane:
 
@@ -101,16 +110,16 @@ Check `lanes` in `prep.json` (`code`, `tests`, `comments`). Skip any lane whose 
    - HEAD_SHA = <head_sha>
    - ADDED = <added>
    - DIFF = <diff>
-   - OUT = <work>/weight-<lane>.json
+   - OUT = <judges.weight-<lane>>
 
    Read-only: do not check out, edit, commit or push anything in any checkout, and post nothing anywhere. The only file you write is OUT. Outside the checkouts named above, read only the files named in this message.
 
    If you cannot read REPO through git at all, do not write OUT. Reply with the exact error instead.
    ```
 
-2. Wait for `code` to finish. Then, if `lanes.tests` is `true`, spawn the **`tests`** subagent using the same template with `<prompts_dir>/weight-tests.md`, `OUT = <work>/weight-tests.json`, and (if `lanes.code` is `true`) one extra input line right before `OUT`:
-   `- CODE = <work>/weight-code.json`
-3. Wait for all Weight subagents to finish, then re-run `score`:
+2. Wait for `code` to finish. Then, if `lanes.tests` is `true`, spawn the **`tests`** subagent using the same template with `<prompts_dir>/weight-tests.md`, `OUT = <judges.weight-tests>`, and (if `lanes.code` is `true`) one extra input line right before `OUT`:
+   `- CODE = <judges.weight-code>`
+3. Wait for all Weight subagents to finish, then re-run `score`. It refuses to score while a lane that is `true` has no result; if a judge failed, tell the user rather than scoring without it:
 
 ```bash
 PYTHONPATH="<skill-dir>" python3 -m gardener score --work "$WORK"
@@ -128,4 +137,4 @@ Never post to GitHub on your own. If the user explicitly asks to post the review
 PYTHONPATH="<skill-dir>" python3 -m gardener publish --work "$WORK"
 ```
 
-Pass `--dry-run` first if the user wants to preview what would be posted.
+It posts exactly what the last `score` produced (same limits, note and Weight results). Pass `--dry-run` first if the user wants to preview what would be posted.

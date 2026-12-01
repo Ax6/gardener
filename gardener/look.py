@@ -52,6 +52,12 @@ def resolve_token():
     env = os.environ.get("GARDENER_READ_TOKEN", "")
     if env:
         return env
+    # The gh token usually has write access. The reviewer reads text the PR author wrote, so it
+    # only gets that token when the person running Gardener asks for it.
+    return gh_token() if os.environ.get("GARDENER_ALLOW_GH_TOKEN") == "1" else ""
+
+
+def gh_token():
     try:
         r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
         return r.stdout.strip() if r.returncode == 0 else ""
@@ -215,7 +221,7 @@ def main(argv=None):
     UNDER_REVIEW = a.head_sha
     TOKEN = resolve_token()
     if not (ORG and TOKEN):
-        sys.exit("look is not set up: it needs --org (or GARDENER_ORG) and GARDENER_READ_TOKEN or `gh auth login`")
+        sys.exit("look is not set up: it needs --org (or GARDENER_ORG) and GARDENER_READ_TOKEN, or GARDENER_ALLOW_GH_TOKEN=1 with `gh auth login`")
     try:
         a.fn(a)
     except Refused as e:

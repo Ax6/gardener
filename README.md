@@ -76,20 +76,21 @@ ln -s "$(pwd)/gardener" ~/.claude/skills/gardener
 - *"Check this branch with gardener"*
 - *"Run gardener on https://github.com/org/repo/pull/42 and post the review when done"*
 
-If you're signed into `gh` (`gh auth login`), Gardener automatically fetches PR metadata, detects stacked PRs, and lets the reviewer look up other repos and open PRs in your org via `look.py`. (You can also set `GARDENER_READ_TOKEN` if you prefer a dedicated read-only token.)
+If you're signed into `gh` (`gh auth login`), Gardener fetches PR metadata and detects stacked PRs. To let the reviewer look up other repos and open PRs in your org (via `look.py`), set `GARDENER_READ_TOKEN` to a read-only token. It won't borrow your `gh` login for that unless you ask for it (`prepare --allow-gh-token`), because that login can usually write.
 
 **3.** Go make a coffee ☕ Small PRs finish in a couple of minutes. Thousand-line ones take longer, since the reviewer really does go and read the code around every piece.
 
 ## How the skill runs under the hood
 
 ```bash
-python3 -m gardener prepare --repo . --pr 42 --work /tmp/gardener-run
-# -> coordinator spawns blind Scope subagent(s) -> scope.json
-python3 -m gardener score --work /tmp/gardener-run
-# -> if Scope passes, coordinator spawns blind Weight subagents -> weight-*.json
-python3 -m gardener score --work /tmp/gardener-run
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gardener-XXXXXX")
+python3 -m gardener prepare --repo . --pr 42 --work "$WORK"
+# -> coordinator spawns blind Scope subagent(s) -> judges/scope*/scope*.json
+python3 -m gardener score --work "$WORK"
+# -> if Scope passes, coordinator spawns blind Weight subagents -> judges/weight-*/weight-*.json
+python3 -m gardener score --work "$WORK"
 # -> writes report.md, card-light.svg, card-dark.svg, outcome.json
-python3 -m gardener publish --work /tmp/gardener-run   # opt-in: posts review to GitHub
+python3 -m gardener publish --work "$WORK"   # opt-in: posts exactly what score produced
 ```
 
 ```bash
@@ -112,7 +113,7 @@ weight = lines flagged ÷ lines added                           code, comments, 
 <br>
 
 - Generated files, config and blank lines are never counted. Neither is a line that only changed its spacing, like the struct your formatter re-aligned.
-- Experiments are yours to keep messy. Put the folders in `skip-paths` and they're left out. The test for what belongs there: if you deleted the folder tomorrow, would anything that runs break?
+- Experiments are yours to keep messy. Pass the folders with `--skip` (for example `--skip lab/`) and they're left out. The test for what belongs there: if you deleted the folder tomorrow, would anything that runs break?
 - Tests count with the piece they belong to: cut the piece and its tests go too, keep it and they all stay. Whether a piece you keep has too many tests is Level 2's call.
 - Doc files are left out of Scope. Weight looks at them.
 - A piece the reviewer couldn't settle counts as needed and shows up as a question.
@@ -128,7 +129,7 @@ The prompts are in [`prompts/`](prompts) and they're pretty much the whole produ
 - "Durable", "guaranteed", "hardened" and friends never count as what the PR is for. Those words are how a title asks for extra machinery, and the machinery has to earn its place: what does one failure cost, compared to the lines it adds?
 - Some stuff is never bloat: the thing the PR is for and the test that shows it, the only check on input from outside, the only check on who can see or change data, error handling that stops stored data getting lost, and changes the PR forces in other places.
 - It has to go and look before it rules. It can't call a line a duplicate until it has found the code being duplicated, and it writes down what it searched for.
-- An open PR counts as existing. Half of a change often lives in another repo's PR that isn't merged yet, so with `gh` auth (or `GARDENER_READ_TOKEN`) the reviewer checks open PRs before it says "nobody uses this". And when a field in a response has no reader anywhere, that's a question for you ("who is going to read this?") and not a cut.
+- An open PR counts as existing. Half of a change often lives in another repo's PR that isn't merged yet, so with `GARDENER_READ_TOKEN` the reviewer checks open PRs before it says "nobody uses this". And when a field in a response has no reader anywhere, that's a question for you ("who is going to read this?") and not a cut.
 - Simple words only.
 
 ## Where it's still dumb
@@ -137,7 +138,7 @@ The prompts are in [`prompts/`](prompts) and they're pretty much the whole produ
 - Different models are differently strict. Same PR, same prompt: one model called about 50% of it extra, another about 85%. Both said "way over", but the marks only mean something for the model you set them with, so pick one reviewer and stick to it.
 - The Weight marks are a first guess. The Scope marks were picked after looking at where real PRs landed, and Weight hasn't had that yet.
 - It's slow. Reading the code around every piece takes minutes.
-- It trusts your team. The reviewer reads whatever the PR author wrote, and runs with your local read access (`gh` or `GARDENER_READ_TOKEN`). Use it on PRs from people you trust.
+- It trusts your team. The reviewer is an agent that reads everything the PR author wrote and can run commands on your machine, with your files and your `GARDENER_READ_TOKEN`. Text in a PR can try to steer it. Use it only on PRs from people you trust, and keep that token read-only.
 
 ## Licence
 
